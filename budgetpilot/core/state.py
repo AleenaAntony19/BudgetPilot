@@ -76,6 +76,24 @@ def get_mode(config: Optional[Dict[str, Any]] = None) -> str:
     return mode if mode in MODES else DEFAULT_MODE
 
 
+OFF_VALUES = ("0", "false", "off", "no")
+
+
+def flag_on(name: str) -> bool:
+    """An experiment switch from the environment: on unless set to 0, false, off or no (any case)."""
+    return os.environ.get(name, "").strip().lower() not in OFF_VALUES
+
+
+def note_enabled(mode: str) -> bool:
+    """Whether enforce mode adds the note (output contract and scope line) to the model's context."""
+    return mode == "enforce" and flag_on("BP_NOTE")
+
+
+def gate_acting(mode: str) -> bool:
+    """Whether enforce mode lets the gate act (rewrites, denials, trimming, recovery). Off: it only logs."""
+    return mode == "enforce" and flag_on("BP_GATE")
+
+
 def set_mode(mode: str) -> str:
     """Persist the mode. Accepts `on` as an alias of `enforce`."""
     resolved = MODE_ALIASES.get(str(mode).strip().lower())
