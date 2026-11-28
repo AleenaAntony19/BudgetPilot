@@ -1,0 +1,82 @@
+diff --git a/shop/cart.py b/shop/cart.py
+index 48c70db..01b6247 100644
+--- a/shop/cart.py
++++ b/shop/cart.py
+@@ -6,8 +6,9 @@ from shop.utils import format_money
+ 
+ 
+ class Cart:
+-    def __init__(self, region="OR"):
++    def __init__(self, region="OR", loyalty=False):
+         self.region = region
++        self.loyalty = loyalty
+         self.items = {}
+ 
+     def add(self, sku, quantity=1):
+@@ -23,9 +24,18 @@ class Cart:
+         """Sum of unit price times quantity for every line."""
+         return pricing.round_price(sum(catalog.price_of(sku) for sku in self.items))
+ 
++    def loyalty_discount(self):
++        """5 percent of the subtotal for loyalty carts, otherwise 0.0."""
++        if not self.loyalty:
++            return 0.0
++        return round(self.subtotal() * 0.05, 2)
++
+     def total_with_tax(self):
+-        subtotal = self.subtotal()
++        subtotal = pricing.round_price(self.subtotal() - self.loyalty_discount())
+         return pricing.round_price(subtotal + tax.tax_for(self.region, subtotal))
+ 
+     def describe(self):
+-        return f"{len(self.items)} line(s), {format_money(self.subtotal())}"
++        text = f"{len(self.items)} line(s), {format_money(self.subtotal())}"
++        if self.loyalty:
++            text += f", loyalty -{format_money(self.loyalty_discount())}"
++        return text
+diff --git a/shop/orders.py b/shop/orders.py
+index dde6479..b2e1f8e 100644
+--- a/shop/orders.py
++++ b/shop/orders.py
+@@ -6,19 +6,22 @@ _next_id = 1000
+ 
+ 
+ class Order:
+-    def __init__(self, order_id, lines, total, region):
++    def __init__(self, order_id, lines, total, region, discount=0.0):
+         self.order_id = order_id
+         self.lines = lines
+         self.total = total
+         self.region = region
++        self.discount = discount
+ 
+     def receipt(self):
+         header = f"Order {self.order_id} ({self.region})"
+         body = [f"  {sku} x{quantity}" for sku, quantity in sorted(self.lines.items())]
++        if self.discount:
++            body.append(f"  LOYALTY -{format_money(self.discount)}")
+         return "\n".join([header, *body, f"  TOTAL {format_money(self.total)}"])
+ 
+ 
+ def place_order(cart):
+     global _next_id
+     _next_id += 1
+-    return Order(_next_id, dict(cart.items), cart.total_with_tax(), cart.region)
++    return Order(_next_id, dict(cart.items), cart.total_with_tax(), cart.region, cart.loyalty_discount())
+diff --git a/shop/report.py b/shop/report.py
+index 21ecff8..7bc7835 100644
+--- a/shop/report.py
++++ b/shop/report.py
+@@ -6,7 +6,11 @@ from shop.utils import format_money
+ 
+ def summary_line(cart):
+     """One line describing a cart, e.g. 'Cart: 12.50 USD before tax'."""
+-    return f"Cart: {format_money(cart.subtotal())} before tax"
++    discount = cart.loyalty_discount()
++    line = f"Cart: {format_money(cart.subtotal() - discount)} before tax"
++    if discount:
++        line += f" (loyalty -{format_money(discount)})"
++    return line
+ 
+ 
+ def category_totals(cart):
