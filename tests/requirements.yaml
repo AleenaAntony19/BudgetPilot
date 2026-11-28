@@ -1,0 +1,28 @@
+# Requirements the ablation study must meet. Tests name the ids they cover on a "Covers:" docstring line.
+# Source "pdf" is ABLATION STUDY.pdf; "spec" is docs/superpowers/specs/2026-11-27-ablation-study-design.md.
+- {id: PDF-ARM-A, source: pdf, text: "Arm A is the baseline: original prompt, no scope note, no governance gate."}
+- {id: PDF-ARM-B, source: pdf, text: "Arm B is note only: the scope note is added and the gate is disabled."}
+- {id: PDF-ARM-C, source: pdf, text: "Arm C is gate only: the scope note is disabled and the gate is enabled."}
+- {id: PDF-ARM-D, source: pdf, text: "Arm D is note plus gate: the combined system."}
+- {id: PDF-M-TOKENS, source: pdf, text: "Total tokens are measured for every arm."}
+- {id: PDF-M-COST, source: pdf, text: "Total cost is measured for every arm."}
+- {id: PDF-M-SUCCESS, source: pdf, text: "Task success rate is measured so savings are not bought with failures."}
+- {id: PDF-M-TOOLS, source: pdf, text: "The number of execution and tool calls is measured."}
+- {id: PDF-G-INTERCEPTED, source: pdf, text: "The number of calls the gate intercepted is measured."}
+- {id: PDF-G-MODIFIED, source: pdf, text: "The number of calls the gate blocked or modified is measured."}
+- {id: PDF-G-BUDGET, source: pdf, text: "Budget violations prevented are measured."}
+- {id: PDF-G-OVERHEAD, source: pdf, text: "The overhead the governance adds is measured."}
+- {id: PDF-NONADD, source: pdf, text: "The combined effect is not assumed additive; the interaction is estimated."}
+- {id: SPEC-DEFAULTS, source: spec, text: "With no new variable set, hook behaviour is unchanged."}
+- {id: SPEC-PASSGUARD, source: spec, text: "A saving counts only if the arm's pass rate did not drop."}
+- {id: SPEC-HELDOUT, source: spec, text: "Held-out tasks are reported separately from the headline result."}
+- {id: SPEC-VALID, source: spec, text: "Manipulation checks mark an experiment invalid when an arm did not run as designed."}
+- {id: SPEC-REPRO, source: spec, text: "Seed, commit and task-file hash are recorded so a result can be reproduced."}
+- {id: SPEC-RESUME, source: spec, text: "An interrupted experiment keeps finished runs and resumes safely."}
+- {id: SPEC-NOLEAK, source: spec, text: "Flags exported in the user's shell do not leak into any arm."}
+- {id: SPEC-NOPDFNUMBERS, source: spec, text: "Reports contain measured numbers only, never the PDF's example numbers."}
+- {id: SPEC-TASKS, source: spec, text: "New benchmark tasks are solvable and do not pass without a change."}
+- {id: SPEC-RECORD, source: spec, text: "Every test run is recorded and documented in a checkpoint."}
+- {id: SPEC-EVERYRUN, source: spec, text: "Every real-model run is listed in the report."}
+- {id: SPEC-PDF, source: spec, text: "The final PDF lists every recorded test."}
+- {id: SPEC-ISOLATED, source: spec, text: "Test sessions load only project and local settings, and every hook fires once per tool call, so the user's own hooks and plugins cannot change an arm."}
