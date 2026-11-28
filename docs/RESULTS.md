@@ -2,6 +2,8 @@
 
 Experiment `ab_20261115_160545`. Written by `bp ab`; do not edit by hand. Raw data: `docs/results/ab_20261115_160545.json` (when archived) or `bench_results/`.
 
+> **Caveat (added 2026-11-27, numbers below unchanged).** This test ran before `bp ab` sessions were isolated from the user's own Claude Code settings (`--setting-sources project,local`). If the machine then had a global BudgetPilot install, every hook may have fired twice; and a plugin that adds session-start text may have put extra text into both arms. Token and billing figures come from the transcripts, but hook-derived counts (gate decisions, tool calls) may be about double, and the size of the saving may differ. It has not been re-measured. The ablation study (`bp ab ablate`) runs with isolated sessions.
+
 ## Result
 
 **Saving: the whole 95% interval is below zero and the pass rate did not drop.**
