@@ -1,0 +1,37 @@
+........................................................................ [  9%]
+........................................................................ [ 19%]
+................................................F....................... [ 29%]
+.............................................s........s................. [ 39%]
+........................................................................ [ 48%]
+........................................................................ [ 58%]
+........................................................................ [ 68%]
+........................................................................ [ 78%]
+.s...................................................................... [ 87%]
+........................................................................ [ 97%]
+.................                                                        [100%]
+=================================== FAILURES ===================================
+_________ test_imported_sessions_are_observe_only_and_show_no_dollars __________
+
+codex_home = PosixPath('/tmp/pytest-of-adithyan/pytest-60/test_imported_sessions_are_obs0/codex')
+capsys = <_pytest.capture.CaptureFixture object at 0x78d1b5b06f30>
+
+    def test_imported_sessions_are_observe_only_and_show_no_dollars(codex_home, capsys):
+        conn = hookdb.open_ready()
+        import_all(conn)
+        data = cc_report.build(conn, SESSION)
+        entry = data["sessions"][0]
+        assert entry["host"] == "codex_cli" and entry["billing"]["mode"] == "unknown" and "ref_usd" not in entry
+        assert entry["policy"]["tier"] == "observe" and not entry["policy"]["show_gate"]
+        # OpenAI models are unpriced until rates are set, so no billing units either
+        assert entry["billing_units"] == 0
+        pricebook.set_rates("openai", "gpt-test-codex", {"input": 1.0, "cache_write_5m": 1.25, "cache_write_1h": 2.0,
+                                                         "cache_read": 0.1, "output": 8.0})
+        priced = cc_report.build(conn, SESSION)["sessions"][0]
+>       assert priced["billing_units"] > 0 and "ref_usd" not in priced             # still unknown billing: no dollars
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       assert (0 > 0)
+
+tests/test_codex_import.py:109: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_codex_import.py::test_imported_sessions_are_observe_only_and_show_no_dollars
+1 failed, 733 passed, 4 skipped in 83.68s (0:01:23)
