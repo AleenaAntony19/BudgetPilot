@@ -90,19 +90,39 @@ def prepare_workdir(fixture: Path, dest: Path) -> Path:
     return dest
 
 
-def child_env(mode: str, bp_home: Path) -> Dict[str, str]:
-    """Environment for the headless session: plan login, no API key, no parent-session variables."""
+# What each arm sets. `observe` / `enforce` are the paired test's arms; the other four are the ablation study's
+# (baseline = observe; note = note without the gate; gate = gate without the note; both = enforce).
+ARM_ENV: Dict[str, Dict[str, str]] = {
+    "baseline": {"BP_MODE": "observe"},
+    "observe": {"BP_MODE": "observe"},
+    "enforce": {"BP_MODE": "enforce"},
+    "both": {"BP_MODE": "enforce"},
+    "note": {"BP_MODE": "enforce", "BP_GATE": "0"},
+    "gate": {"BP_MODE": "enforce", "BP_NOTE": "0"},
+}
+
+
+def child_env(arm: str, bp_home: Path) -> Dict[str, str]:
+    """Environment for the headless session: plan login, no API key, no parent-session variables.
+
+    Every inherited BP_* variable is dropped, so a switch exported in the user's shell never reaches an arm;
+    the arm then sets its own. An arm name outside ARM_ENV is used as the mode.
+    """
     env = {k: v for k, v in os.environ.items()
            if not (k.startswith("CLAUDE") and k != "CLAUDE_CONFIG_DIR") and not k.startswith("BP_")
            and k != "ANTHROPIC_API_KEY"}
-    env.update(BP_MODE=mode, BP_HITL="0", BP_HOME=str(bp_home))
+    env.update(ARM_ENV.get(arm, {"BP_MODE": arm}))
+    env.update(BP_HITL="0", BP_HOME=str(bp_home))
     env["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), env.get("PATH", "")])
     return env
 
 
 def run_claude(claude: str, prompt: str, cwd: Path, env: Dict[str, str], model: str, timeout: int) -> Dict[str, Any]:
+    # `--setting-sources project,local` leaves out the user's own settings: their global hooks (a BudgetPilot
+    # install fired every hook twice) and plugins (one injected a long skill text into every session) would
+    # otherwise change what an arm is. Login credentials are not settings and still apply.
     command = [claude, "-p", prompt, "--output-format", "json", "--permission-mode", "acceptEdits",
-               "--allowedTools", ALLOWED_TOOLS, "--model", model]
+               "--allowedTools", ALLOWED_TOOLS, "--model", model, "--setting-sources", "project,local"]
     started = time.time()
     try:
         proc = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout,
@@ -125,6 +145,32 @@ def find_transcript(session_id: str) -> Optional[str]:
     base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
     found = glob.glob(str(base / "*" / f"{session_id}.jsonl"))
     return found[0] if found else None
+
+
+def count_tool_calls(transcript: str) -> Dict[str, int]:
+    """Tool calls the model made, from the session transcript (hooks cannot change it).
+
+    `attempted` counts unique tool-use ids. `rejected` counts those whose result is a `<tool_use_error>`: Claude
+    Code's own input validation (for example a mistyped path) turns such a call down before any hook runs, so it
+    leaves no gate event. Approval prompts and the gate's own denials are not counted: hooks still fire for them.
+    """
+    ids, rejected = set(), set()
+    with open(transcript, "rb") as handle:
+        for line in handle:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            content = (row.get("message") or {}).get("content") if isinstance(row, dict) else None
+            for block in content if isinstance(content, list) else []:
+                if not isinstance(block, dict):
+                    continue
+                if row.get("type") == "assistant" and block.get("type") == "tool_use":
+                    ids.add(block.get("id") or f"anonymous-{len(ids)}")
+                elif row.get("type") == "user" and block.get("type") == "tool_result" \
+                        and "<tool_use_error>" in json.dumps(block.get("content")):
+                    rejected.add(block.get("tool_use_id"))
+    return {"attempted": len(ids), "rejected": len(rejected & ids)}
 
 
 def verify(task: Dict[str, Any], workdir: Path, timeout: int = 180) -> bool:
@@ -150,7 +196,9 @@ def verify(task: Dict[str, Any], workdir: Path, timeout: int = 180) -> bool:
 def hook_stats(bp_home: Path) -> Dict[str, Any]:
     """What the hooks recorded during one run (its own temporary database)."""
     stats: Dict[str, Any] = {"gate": {}, "overhead_tokens_est": 0, "avoided_tokens_est": 0, "trimmed_tokens_est": 0,
-                             "scope": None, "hook_errors": False}
+                             "scope": None, "hook_errors": False, "tool_calls": 0, "tool_calls_denied": 0,
+                             "hook_latency_ms": 0.0, "note_tokens_est": 0, "acting_events": 0, "gate_events_total": 0,
+                             "ctx_over_budget": False, "out_over_budget": False}
     db = bp_home / "bp.db"
     stats["hook_errors"] = (bp_home / "hook_errors.log").exists()
     if not db.exists():
@@ -166,10 +214,50 @@ def hook_stats(bp_home: Path) -> Dict[str, Any]:
             "SELECT COALESCE(SUM(trimmed_tokens_est),0) FROM tool_obs WHERE truncated=1").fetchone()[0]
         row = conn.execute("SELECT COALESCE(SUM(overhead_tokens_est),0), MAX(scope) FROM tasks_bp").fetchone()
         stats["overhead_tokens_est"], stats["scope"] = row[0], row[1]
+        stats["tool_calls"] = conn.execute("SELECT COUNT(*) FROM tool_obs").fetchone()[0]
+        stats["gate_events_total"] = conn.execute("SELECT COUNT(*) FROM gate_events").fetchone()[0]
+        stats["tool_calls_denied"] = conn.execute(
+            "SELECT COUNT(*) FROM gate_events WHERE verdict IN ('deny', 'ask')").fetchone()[0]
+        # PreToolUse only: it is the one hook that records its own latency
+        stats["hook_latency_ms"] = round(conn.execute(
+            "SELECT COALESCE(SUM(latency_ms), 0) FROM gate_events").fetchone()[0], 2)
+        stats["acting_events"] = conn.execute(
+            "SELECT COUNT(*) FROM gate_events WHERE verdict <> 'allow' AND verdict NOT LIKE 'would!_%' ESCAPE '!'"
+        ).fetchone()[0]
+        for state_json, ctx_used, ctx_budget, out_used, out_budget in conn.execute(
+                "SELECT state, ctx_used_est, ctx_budget, out_used, out_budget FROM tasks_bp"):
+            try:
+                stats["note_tokens_est"] += int(json.loads(state_json or "{}").get("note_tokens_est", 0))
+            except (ValueError, TypeError, AttributeError):
+                pass
+            stats["ctx_over_budget"] |= bool(ctx_budget) and (ctx_used or 0) > ctx_budget
+            stats["out_over_budget"] |= bool(out_budget) and (out_used or 0) > out_budget
         conn.close()
     except sqlite3.Error:
         pass
     return stats
+
+
+def api_failure(transcript: str) -> Optional[str]:
+    """The text of an API error that ended the session, or None.
+
+    Only the last assistant message counts: Claude Code retries a dropped request, so an error followed by a
+    normal reply was recovered from and the run is still a measurement of the model.
+    """
+    last = None
+    with open(transcript, "rb") as handle:
+        for line in handle:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("type") == "assistant":
+                last = row
+    if not last or not last.get("isApiErrorMessage"):
+        return None
+    content = (last.get("message") or {}).get("content")
+    text = " ".join(b.get("text", "") for b in content if isinstance(b, dict)) if isinstance(content, list) else ""
+    return text.strip() or str(last.get("apiError") or "API error")
 
 
 def run_one(claude: str, task: Dict[str, Any], arm: str, repeat: int, fixture: Path, model: str,
@@ -195,16 +283,24 @@ def run_one(claude: str, task: Dict[str, Any], arm: str, repeat: int, fixture: P
                 out_tok=totals["output_tokens"], thinking_tok=totals["thinking_tokens"], turns=totals["turns"],
                 cache_hit_ratio=totals["cache_hit_ratio"], price_guess=totals["price_guess"],
             )
+            counts = count_tool_calls(transcript)
+            run.update(tool_calls_attempted=counts["attempted"], tool_calls_rejected=counts["rejected"])
             usage = result.get("usage") or {}
             reported = {"in_tok": usage.get("input_tokens"), "cache_w": usage.get("cache_creation_input_tokens"),
                         "cache_r": usage.get("cache_read_input_tokens"), "out_tok": usage.get("output_tokens")}
             run["usage_discrepancy"] = {k: (run[k] - v) for k, v in reported.items() if isinstance(v, (int, float))}
+            down = None if run["error"] else api_failure(transcript)
+            if down:
+                # the model never answered: this is an outage, not a task the model failed
+                run["error"], run["passed"] = f"API unreachable: {down[:200]}", False
         elif not run["error"]:
             run["error"] = "transcript not found"
         run["hooks"] = hook_stats(bp_home)
         if keep_dir is not None:
             dest = keep_dir / f"{task['id']}_{arm}_{repeat}"
             shutil.copytree(bp_home, dest, dirs_exist_ok=True)
+            if transcript:
+                shutil.copy(transcript, dest / "transcript.jsonl")
         return run
 
 
