@@ -248,7 +248,7 @@ def on_user_prompt_submit(payload: Dict[str, Any], cfg: Dict[str, Any], mode: st
         task_id = str(payload.get("prompt_id") or f"{session_id}:{int(time.time() * 1000)}")
 
         context = ""
-        if mode == "enforce":
+        if bp_state.note_enabled(mode):
             parts = []
             if not hookdb.contract_sent(conn, session_id):
                 parts.append(CONTRACT_TEXT)
@@ -258,13 +258,16 @@ def on_user_prompt_submit(payload: Dict[str, Any], cfg: Dict[str, Any], mode: st
 
         hookdb.write(conn, "UPDATE tasks_bp SET status='done' WHERE session_id=? AND status='active' AND task_id<>?",
                      (session_id, task_id))
+        note_tokens = ccgate.est_tokens(context, cpt)
+        task_state = ccgate.init_state(prompt)
+        task_state["note_tokens_est"] = note_tokens  # kept apart from later gate overhead, for the ablation study
         hookdb.create_task(conn, {
             "task_id": task_id, "session_id": session_id, "ts": time.time(),
             "repo_id": hookdb.repo_id_for(cwd), "cwd": cwd,
             "prompt_tokens_est": ccgate.est_tokens(prompt, cpt), "scope": scope, "scope_conf": confidence,
             "mode": mode, "budget_slider": slider,
             "ctx_budget": int(limits.context_budget_tokens * factor), "out_budget": out_budget,
-            "overhead_tokens_est": ccgate.est_tokens(context, cpt), "state": ccgate.init_state(prompt),
+            "overhead_tokens_est": note_tokens, "state": task_state,
         })
         if not context:
             return None
@@ -291,7 +294,7 @@ def on_session_start(payload: Dict[str, Any], cfg: Dict[str, Any], mode: str) ->
         context = []
         if warning and mode == "enforce":
             context.append(warning)
-        if mode == "enforce" and payload.get("source") != "resume" and not hookdb.contract_sent(conn, session_id):
+        if bp_state.note_enabled(mode) and payload.get("source") != "resume" and not hookdb.contract_sent(conn, session_id):
             hookdb.mark_contract_sent(conn, session_id)
             context.append(CONTRACT_TEXT)
         if not warning and not context:
@@ -355,7 +358,7 @@ def on_pre_tool_use(payload: Dict[str, Any], cfg: Dict[str, Any], mode: str) -> 
             if decision.verdict == "rewrite" and tool not in ("Read", "Grep"):
                 decision.verdict, decision.updated_input = "allow", None  # never auto-approve other tools
 
-            acting = mode == "enforce" and not fallback
+            acting = bp_state.gate_acting(mode) and not fallback
             verdict = decision.verdict
             if acting:
                 output = _pre_output(decision)
@@ -394,7 +397,7 @@ def on_post_tool_use(payload: Dict[str, Any], cfg: Dict[str, Any], mode: str) ->
         use_id = str(payload.get("tool_use_id") or "")
         session_id = str(payload.get("session_id") or "")
         cpt = _chars_per_token(cfg)
-        enforce = mode == "enforce"
+        enforce = bp_state.gate_acting(mode)
 
         tokens = ccgate.est_tokens(measured_text(tool, response), cpt)
         trimmed_tokens, output = 0, None
@@ -532,7 +535,7 @@ def on_post_tool_use_failure(payload: Dict[str, Any], cfg: Dict[str, Any], mode:
                         recovery_flow.human_allowed_retry(conn, task)
                     text = recovery_flow.on_test_failure(
                         conn, prepared, task, cwd, hitl=bp_state.hitl_enabled(cfg),
-                        slider=str(task.get("budget_slider") or "balanced"), enforce=mode == "enforce",
+                        slider=str(task.get("budget_slider") or "balanced"), enforce=bp_state.gate_acting(mode),
                     )
                     if text:
                         task["overhead_tokens_est"] = int(task.get("overhead_tokens_est", 0)) + ccgate.est_tokens(text, cpt)

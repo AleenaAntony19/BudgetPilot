@@ -13,6 +13,10 @@ How the project got here, release by release: [docs/HISTORY.md](docs/HISTORY.md)
 - `bp gateway`: local API proxy with exact usage and an optional hard budget.
 - `bp import codex` and `bp capture codex` (experimental, measure only).
 - `bp report` shows Claude Code usage (`--legacy` for the 1.0 report).
+- Ablation study of the scope note and the governance gate: `BP_NOTE=0` and `BP_GATE=0` switch each off inside enforce mode (default on, behaviour unchanged); `bp ab ablate` runs four arms (baseline, note only, gate only, both) with block-wise random order, a run record saved after every run and resumable, and writes `docs/ABLATION.md` with contrasts against baseline, the interaction, a pass-rate guard, held-out tasks reported separately and manipulation checks; `bp ab ablate-report` rebuilds a report from its JSON.
+- `bp ab` sessions now run with `--setting-sources project,local`, so the user's own hooks and plugins cannot change an arm (a global BudgetPilot install had made every hook fire twice); tool calls are counted from the session transcript; a new manipulation check, `hooks_fire_once`, compares gate events with tool calls.
+- A `bp ab` session that ends on an API error (for example a network outage) is now recorded as an error, not as a task the model failed; `bp ab ablate-void` sets such runs aside with a reason (kept in `<experiment>.voided.jsonl` and shown in the report) so `--resume` runs them again.
+- Test recorder (`python -m budgetpilot.bench.testlog`): numbered checkpoints of the whole test suite with raw JUnit, a JSON summary and an HTML report, a requirement-to-test coverage matrix, and an index; see [docs/TESTING.md](docs/TESTING.md).
 
 ### Fixed
 

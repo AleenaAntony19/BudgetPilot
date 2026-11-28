@@ -1,0 +1,19 @@
+diff --git a/shop/catalog.py b/shop/catalog.py
+index 71dca50..79ef9db 100644
+--- a/shop/catalog.py
++++ b/shop/catalog.py
+@@ -3142,6 +3142,14 @@ def find_by_sku(sku):
+         raise UnknownProduct(sku) from None
+ 
+ 
++def search(text):
++    """SKUs whose product name contains `text`, ignoring case and surrounding whitespace, sorted."""
++    needle = text.strip().lower()
++    if not needle:
++        return []
++    return sorted(sku for sku, row in PRODUCTS.items() if needle in row[0].lower())
++
++
+ def price_of(sku):
+     return find_by_sku(sku)[2]
+ 

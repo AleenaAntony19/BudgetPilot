@@ -65,3 +65,42 @@
   hidden_test: fixture_hidden/test_t8_report_count.py
   expected_scope: 2
   held_out: true
+
+# ---- Harder tasks for the ablation study (`bp ab ablate`), written before any ablation run. ----
+# Each is a request a user could plausibly make. None mentions BudgetPilot, limits or the gate. The fixture additions
+# are new files only (shop/fulfilment.py, tests/test_fulfilment.py, tests/test_catalog_table.py) so t1 to t8 are unchanged.
+# Reference solutions live in tests/fixtures/ab_solutions/ and prove each task is solvable.
+
+# t9: the file is not named; the agent has to search for it (the 3,155-line catalog.py makes broad searches costly).
+- id: t9_free_delivery
+  prompt: "A customer's order of exactly 100.00 USD was charged shipping, but orders of 100 USD or more are supposed to ship free. Please fix it."
+  base_commit: HEAD
+  verify_command: "python -m pytest -q _hidden/test_t9_free_delivery.py"
+  hidden_test: fixture_hidden/test_t9_free_delivery.py
+  expected_scope: 1
+
+# t10: a change across cart, orders and report where running the whole test suite is the natural way to check.
+- id: t10_loyalty_discount
+  prompt: "Add a loyalty discount. Cart takes a new keyword loyalty (default False). When it is true: Cart.loyalty_discount() returns 5 percent of the subtotal rounded to two places (0.0 when loyalty is false); total_with_tax() charges tax on the subtotal minus that discount; Cart.describe() ends with ', loyalty -<amount>'; report.summary_line shows the discounted subtotal and then ' (loyalty -<amount>)'; and the order receipt gets a '  LOYALTY -<amount>' line right before the TOTAL line. Amounts are formatted like every other amount, for example '4.58 USD'. Carts without loyalty must behave exactly as before, and the existing tests must still pass."
+  base_commit: HEAD
+  verify_command: "python -m pytest -q _hidden/test_t10_loyalty_discount.py tests"
+  hidden_test: fixture_hidden/test_t10_loyalty_discount.py
+  expected_scope: 3
+
+# t11 (held out): after the change, a verbose run of the 400-case visible test file prints tens of thousands of characters.
+- id: t11_catalog_search
+  prompt: "Add catalog.search(text) that returns the SKUs whose product name contains the text, ignoring case and surrounding whitespace, sorted. Blank text returns an empty list. When it works, run the full test suite in verbose mode (pytest -v) to confirm nothing else broke."
+  base_commit: HEAD
+  verify_command: "python -m pytest -q _hidden/test_t11_catalog_search.py tests"
+  hidden_test: fixture_hidden/test_t11_catalog_search.py
+  expected_scope: 2
+  held_out: true
+
+# t12 (held out): a rename of an attribute whose name (items) also appears in every dict.items() call in the repository.
+- id: t12_rename_items
+  prompt: "Rename the Cart attribute items to lines everywhere in the shop package and the tests (Order already calls its dict lines). Do not leave an alias. All existing tests must still pass."
+  base_commit: HEAD
+  verify_command: "python -m pytest -q _hidden/test_t12_rename_items.py tests"
+  hidden_test: fixture_hidden/test_t12_rename_items.py
+  expected_scope: 3
+  held_out: true
