@@ -2243,6 +2243,26 @@ def create_parser() -> argparse.ArgumentParser:
         sub_parser.add_argument("--seed", type=int, default=0, help="Seed for the run order")
         sub_parser.add_argument("--timeout", type=int, default=600, help="Seconds per session")
         sub_parser.add_argument("--yes", "-y", action="store_true", help="Do not ask for confirmation")
+    ablate = ab_sub.add_parser("ablate", help="Ablation study: scope note x governance gate (four arms)")
+    ablate.add_argument("--model", default="haiku", help="Model for every arm (default: haiku)")
+    ablate.add_argument("--repeats", type=int, default=None, help="Repeats per task and arm (default: 5)")
+    ablate.add_argument("--task", action="append", default=None, help="Task id (repeatable; default: all tasks)")
+    ablate.add_argument("--arms", default=None, help="Comma-separated arms (default: baseline,note,gate,both)")
+    ablate.add_argument("--tasks", default=None, help="Task file (default: bench/ab_tasks.yaml)")
+    ablate.add_argument("--fixture", default=None, help="Fixture repository (default: bench/fixture_repo)")
+    ablate.add_argument("--out", default=None, help="Directory for the JSON result and run record (default: bench_results)")
+    ablate.add_argument("--report-md", default=None, help="Markdown report path (default: docs/ABLATION.md)")
+    ablate.add_argument("--seed", type=int, default=0, help="Seed for the run order")
+    ablate.add_argument("--timeout", type=int, default=600, help="Seconds per session")
+    ablate.add_argument("--resume", default=None, help="Resume an interrupted run from its .runs.jsonl record")
+    ablate.add_argument("--yes", "-y", action="store_true", help="Do not ask for confirmation")
+    ablate_void = ab_sub.add_parser("ablate-void", help="Set runs aside (e.g. a network outage) so --resume redoes them")
+    ablate_void.add_argument("record", help="bench_results/ablation_<timestamp>.runs.jsonl")
+    ablate_void.add_argument("--run", action="append", required=True, help="task:arm:repeat (repeatable)")
+    ablate_void.add_argument("--reason", required=True, help="Why these runs are set aside (kept in the record)")
+    ablate_report = ab_sub.add_parser("ablate-report", help="Rebuild the ablation report from a saved JSON result")
+    ablate_report.add_argument("json", help="bench_results/ablation_<timestamp>.json")
+    ablate_report.add_argument("--report-md", default=None, help="Markdown report path (default: docs/ABLATION.md)")
     ab_report = ab_sub.add_parser("report", help="Rebuild the Markdown report from a saved JSON result")
     ab_report.add_argument("json", help="bench_results/ab_<timestamp>.json")
     ab_report.add_argument("--results-md", default=None, help="Markdown report path (default: docs/RESULTS.md)")
@@ -2627,11 +2647,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cc_cli.run_dashboard(port=args.port, open_browser=not args.no_open, stop=args.stop)
 
     elif args.command == "ab":
-        from budgetpilot.bench import ab
+        from budgetpilot.bench import ab, ablation
         if args.ab_command == "report":
             return ab.main_ab("report", report_json=args.json, results_md=args.results_md)
+        if args.ab_command == "ablate-void":
+            try:
+                done = ablation.void_runs(Path(args.record), args.run, args.reason)
+            except ValueError as exc:
+                print(str(exc))
+                return 1
+            print(f"voided {len(done)} run(s): {', '.join(done)}")
+            return 0
+        if args.ab_command == "ablate-report":
+            return ablation.main_ablation("report", report_json=args.json, report_md=args.report_md)
+        if args.ab_command == "ablate":
+            return ablation.main_ablation(
+                "run", tasks_path=args.tasks, fixture=args.fixture, repeats=args.repeats, model=args.model,
+                task_ids=args.task, arms=args.arms.split(",") if args.arms else None, out_dir=args.out,
+                report_md=args.report_md, seed=args.seed, timeout=args.timeout, resume=args.resume, yes=args.yes)
         if args.ab_command not in ("smoke", "run"):
-            print("usage: bp ab smoke | run | report")
+            print("usage: bp ab smoke | run | report | ablate | ablate-report | ablate-void")
             return 1
         return ab.main_ab(
             args.ab_command, tasks_path=args.tasks, fixture=args.fixture, repeats=args.repeats, model=args.model,
