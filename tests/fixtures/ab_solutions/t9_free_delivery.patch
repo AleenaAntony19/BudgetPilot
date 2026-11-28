@@ -1,0 +1,12 @@
+diff --git a/shop/fulfilment.py b/shop/fulfilment.py
+index 1103545..5dbd748 100644
+--- a/shop/fulfilment.py
++++ b/shop/fulfilment.py
+@@ -12,6 +12,6 @@ FLAT_FEES = {
+ 
+ def delivery_fee(order_total, region):
+     """Fee for delivering an order. Orders of FREE_DELIVERY_FROM or more ship free."""
+-    if order_total > FREE_DELIVERY_FROM:
++    if order_total >= FREE_DELIVERY_FROM:
+         return 0.0
+     return FLAT_FEES[region]
