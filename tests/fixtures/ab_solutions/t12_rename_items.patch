@@ -1,0 +1,67 @@
+diff --git a/shop/cart.py b/shop/cart.py
+index 48c70db..95ee3b3 100644
+--- a/shop/cart.py
++++ b/shop/cart.py
+@@ -8,24 +8,24 @@ from shop.utils import format_money
+ class Cart:
+     def __init__(self, region="OR"):
+         self.region = region
+-        self.items = {}
++        self.lines = {}
+ 
+     def add(self, sku, quantity=1):
+         if quantity <= 0:
+             raise InvalidQuantity(f"quantity must be positive, got {quantity}")
+         catalog.find_by_sku(sku)  # raises UnknownProduct
+-        self.items[sku] = self.items.get(sku, 0) + quantity
++        self.lines[sku] = self.lines.get(sku, 0) + quantity
+ 
+     def remove(self, sku):
+-        self.items.pop(sku, None)
++        self.lines.pop(sku, None)
+ 
+     def subtotal(self):
+         """Sum of unit price times quantity for every line."""
+-        return pricing.round_price(sum(catalog.price_of(sku) for sku in self.items))
++        return pricing.round_price(sum(catalog.price_of(sku) for sku in self.lines))
+ 
+     def total_with_tax(self):
+         subtotal = self.subtotal()
+         return pricing.round_price(subtotal + tax.tax_for(self.region, subtotal))
+ 
+     def describe(self):
+-        return f"{len(self.items)} line(s), {format_money(self.subtotal())}"
++        return f"{len(self.lines)} line(s), {format_money(self.subtotal())}"
+diff --git a/shop/orders.py b/shop/orders.py
+index dde6479..3f5e612 100644
+--- a/shop/orders.py
++++ b/shop/orders.py
+@@ -21,4 +21,4 @@ class Order:
+ def place_order(cart):
+     global _next_id
+     _next_id += 1
+-    return Order(_next_id, dict(cart.items), cart.total_with_tax(), cart.region)
++    return Order(_next_id, dict(cart.lines), cart.total_with_tax(), cart.region)
+diff --git a/shop/report.py b/shop/report.py
+index 21ecff8..23fc065 100644
+--- a/shop/report.py
++++ b/shop/report.py
+@@ -12,7 +12,7 @@ def summary_line(cart):
+ def category_totals(cart):
+     """Money spent per category, formatted, sorted by category."""
+     totals = {}
+-    for sku, quantity in cart.items.items():
++    for sku, quantity in cart.lines.items():
+         _, category, price, _ = catalog.find_by_sku(sku)
+         totals[category] = totals.get(category, 0.0) + price * quantity
+     return {category: format_money(amount) for category, amount in sorted(totals.items())}
+diff --git a/tests/test_cart.py b/tests/test_cart.py
+index 7e0f0fc..864f633 100644
+--- a/tests/test_cart.py
++++ b/tests/test_cart.py
+@@ -18,4 +18,4 @@ def test_remove():
+     cart = Cart()
+     cart.add("GAR-0001")
+     cart.remove("GAR-0001")
+-    assert cart.items == {}
++    assert cart.lines == {}
