@@ -17,3 +17,6 @@ bench_results/
 
 # Editor
 .obsidian/
+
+# Dashboard frontend
+node_modules/

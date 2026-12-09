@@ -102,19 +102,68 @@ def test_endpoints_with_data(served, seeded):
     assert len(json.loads(get(served, "/api/tasks")[1])["tasks"]) == 1
     ab = json.loads(get(served, "/api/ab")[1])
     assert len(ab["runs"]) == 6 and ab["summary"]["experiment"] == "ab_1"
+    assert len(ab["experiment_runs"]) == 6 and {r["arm"] for r in ab["experiment_runs"]} == {"observe", "enforce"}
 
 
-def test_page_has_no_external_urls_and_all_panels(served):
+def test_tasks_carry_their_cost_and_story(served, seeded):
+    history = json.loads(get(served, "/api/tasks")[1])
+    assert history["total"] == 1
+    task = history["tasks"][0]
+    assert task["project"] == "repo" and "cwd" not in task and "state" not in task
+    assert task["gate_actions"] == 2 and task["trimmed"] >= 1 and task["failed_runs"] == 1
+    assert task["timeline"][0]["kind"] == "task"
+    assert set(task["cost"]) >= {"turns", "billing_units", "output", "unpriced_turns"}
+
+
+def test_usage_by_day_and_session_matches_the_ledger(served, seeded):
+    usage = json.loads(get(served, "/api/usage")[1])
+    session = usage["sessions"][0]
+    assert session["session_id"] == "session-1" and session["turns"] == 12 and session["output"] == 2003
+    assert sum(d["turns"] for d in usage["days"]) == 12 and session["billing_units"] > 0
+    assert sum(d["billing_units"] for d in usage["days"]) == pytest.approx(session["billing_units"], abs=1)
+    days = [d["day"] for d in usage["days"]]
+    assert days == sorted(days) and len(days) <= dash.USAGE_DAYS
+
+
+def test_page_is_self_contained_and_has_every_view(served):
     response, body = get(served, "/")
     assert response.status == 200 and response.getheader("Content-Type").startswith("text/html")
-    assert re.findall(r"https?://[^\s\"'<>)]+", body) == []
+    # The bundle may only name XML namespaces and React's error-code page; it loads nothing from outside.
+    urls = re.findall(r"https?://[^\s\"'<>)`]+", body)
+    assert [u for u in urls if not u.startswith(("http://www.w3.org/", "https://react.dev/errors/"))] == []
+    assert re.findall(r"<(?:script|link|img)\b[^>]*\s(?:src|href)=[\"']?(?:https?:)?//", body) == []
     assert "Access-Control-Allow-Origin" not in dict(response.getheaders())
     assert "default-src 'none'" in response.getheader("Content-Security-Policy")
-    for panel in ("Status", "Tokens", "Savings", "Scope &amp; budget", "Gate", "Failure fingerprints", "Recovery",
-                  "Connections"):
-        assert f"<h2>{panel}" in body
-    assert "prefers-color-scheme: dark" in body and "#e8f5e9" in body and "#2e7d32" in body
-    assert "setInterval(refresh,3000)" in body and "estimated" in body.lower()
+    for text in ("Failures", "History", "Runs behind this result", "Savings", "Gate", "System", "Next step", "What happened", "Estimated, not measured"):
+        assert text in body, text
+    assert "prefers-color-scheme" in body and "--primary:" in body  # a light and a dark palette, whatever its hue
+
+
+def test_incidents_join_a_failure_with_its_decision_and_timeline(served, seeded):
+    incidents = json.loads(get(served, "/api/incidents")[1])["incidents"]
+    assert len(incidents) == 1
+    incident = incidents[0]
+    assert incident["failure_class"] == "assertion_local" and incident["project"] == "repo"
+    assert incident["status"] == "applied" and incident["latest"]["decided_by"] == "auto"
+    assert isinstance(incident["latest"]["router_scores"], dict)
+    kinds = [i["kind"] for i in incident["timeline"]]
+    assert kinds[0] == "task" and {"gate", "trim", "failure"} <= set(kinds)
+    assert [i["ts"] for i in incident["timeline"]] == sorted(i["ts"] for i in incident["timeline"])
+    assert all(i["verdict"] != "allow" for i in incident["timeline"] if i["kind"] == "gate")
+
+
+@pytest.mark.parametrize("latest, pending, expected", [
+    (None, None, "open"),
+    ({"outcome": None, "chosen": None}, "sig", "waiting"),
+    ({"outcome": "resolved", "chosen": "reflect"}, None, "resolved"),
+    ({"outcome": "attempt_cap", "chosen": "stop"}, None, "stopped"),
+    ({"outcome": "observed", "chosen": None}, None, "observed"),
+    ({"outcome": "not_managed", "chosen": None}, None, "unmanaged"),
+    ({"outcome": None, "chosen": "replan"}, None, "applied"),
+    ({"outcome": None, "chosen": None}, "another", "open"),
+])
+def test_incident_status(latest, pending, expected):
+    assert dash._incident_status("sig", latest, pending) == expected
 
 
 def test_binds_loopback_only_and_rejects_foreign_hosts(served):

@@ -35,7 +35,7 @@ where = ["."]
 include = ["budgetpilot*"]
 
 [tool.setuptools.package-data]
-budgetpilot = ["data/*.json"]
+budgetpilot = ["data/*.json", "dashboard/static/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -131,22 +131,30 @@ How to choose between hosts and what each cannot do: [HOST_SUPPORT.md](HOST_SUPP
 
 ## Dashboard
 
-`bp dashboard` (or `bp_dashboard` in Claude Code) serves one page at `http://127.0.0.1:8765` (the next free port if that one is busy). It reads the database read-only and refreshes every 3 seconds. Panels:
+`bp dashboard` (or `bp_dashboard` in Claude Code) serves one page at `http://127.0.0.1:8765` (the next free port if that one is busy). It reads the database read-only and refreshes every 3 seconds (task history, usage and A/B runs every 10 seconds while their view is open). Views:
 
-| Panel | Shows |
+| View | Shows |
 |---|---|
-| Status | Mode, dial, when hooks and the MCP server were last seen, host and its tier, billing mode (confidence, "set by you", mixed), price-book date with a stale badge and the drift message, version. A red banner when an API key is set although you said you use a plan |
-| Tokens | Token use for this session and the last 24 hours, billing units, cache-hit ratio per turn (with drops flagged). Dollars only when the session is billed per token; 24-hour dollars count only such sessions, without mixed ones |
-| Savings | The latest paired A/B result (measured), and tokens avoided by the gate and by trimming, BudgetPilot's own overhead and the net (all labelled estimated) |
-| Scope & budget | The current task's scope and confidence, context and output budget used, a pending recovery |
-| Gate | Decision counts, top rules with estimated tokens avoided, the last 10 decisions |
-| Failure fingerprints | The persistent failure ledger: signature, class, count, actions tried, what resolved it |
-| Recovery | Recovery decisions: recommended and chosen action, who chose, outcome |
-| Connections | Hook, MCP and dashboard processes, the current transcript, and how far the estimator's token estimates are from the transcript totals |
+| Overview (default) | What BudgetPilot does, the published paired test with its caveats, the most urgent failure, how it works and common questions |
+| Failures | Filters by project and status. Each failure fingerprint with its status, message, next step, what was tried and what resolved it, the router's score for each recovery action, and a timeline of the task: prompt scope, gate interventions, trimmed output, failed test runs. Below, a table of the newest recovery decisions |
+| History | The newest 50 tasks grouped by session: what each cost (billing units, turns, output) and, when opened, its timeline |
+| Savings | The latest paired A/B result with its confidence interval (measured) and every run behind it (pass or fail, billing units, turns, time); gate, trimming, overhead and net tokens (labelled estimated); billing units per day or per session; token use for this session and the last 24 hours; cache-hit ratio per turn. Dollars only when the session is billed per token; 24-hour dollars count only such sessions, without mixed ones |
+| Gate | The current task's budgets, the rules that acted (by plain name) and the last 10 decisions |
+| System | Mode, dial, host and its tier, billing mode, price-book date and drift, MCP server, estimator calibration, transcript and connections |
 
-For a host without hooks (gateway, MCP-only, imported logs) the Scope & budget, Gate and Recovery panels are hidden: BudgetPilot does not act there.
+The footer shows mode, dial and when the hooks last reported. A Privacy view states what the dashboard reads and keeps. The page follows the `landing-page-design` rules for type (Geist, built into the file), spacing, radius and motion. A red banner appears when an API key is set although you said you use a plan.
 
-JSON endpoints under `/api/` (`summary`, `tasks`, `gate`, `failures`, `recovery`, `connections`, `ab`) serve the same data. Code: `budgetpilot/dashboard/server.py`.
+Commands shown on the page have a copy button. For a host without hooks (gateway, MCP-only, imported logs) the Gate view, task scopes, budgets and gate actions in History, the recovery table and the next step and router scores of a failure are hidden: BudgetPilot does not act there.
+
+JSON endpoints under `/api/` (`summary`, `incidents`, `tasks`, `usage`, `gate`, `failures`, `recovery`, `connections`, `ab`) serve the data. Server: `budgetpilot/dashboard/server.py`.
+
+The page is a React app in `dashboard-ui/`, built into the single file `budgetpilot/dashboard/static/index.html`, which is committed, so installing BudgetPilot needs no Node. After changing the app, rebuild and commit that file:
+
+```bash
+cd dashboard-ui && npm ci && npm run build
+```
+
+`npm run dev` serves the app with live reload and forwards `/api` to a dashboard running on port 8765.
 
 ## Repository layout
 
@@ -158,7 +166,8 @@ JSON endpoints under `/api/` (`summary`, `tasks`, `gate`, `failures`, `recovery`
 | `budgetpilot/hosts/` | Host adapters, normalised usage, billing detection, display policy |
 | `budgetpilot/gateway/` | `bp gateway` |
 | `budgetpilot/data/pricebook.json` | Bundled price snapshot |
-| `budgetpilot/dashboard/` | The local dashboard |
+| `budgetpilot/dashboard/` | The local dashboard server and its built page |
+| `dashboard-ui/` | Source of the dashboard page (React, Vite) |
 | `budgetpilot/bench/` | `ab.py` (the paired A/B harness behind `bp ab`); the other files are the 1.0 benchmark (`bp bench`) |
 | `budgetpilot/installer.py`, `cc_cli.py`, `capture_hook.py` | `bp install` / `uninstall` / `doctor` / `capture` |
 | `budgetpilot/cli.py` | The `bp` command |

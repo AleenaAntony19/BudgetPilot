@@ -38,7 +38,11 @@ def test_dashboard_hides_control_panels_for_a_measure_only_host(tmp_path, monkey
     assert summary["host_adapter"]["id"] == "codex_cli"
     assert summary["host_adapter"]["tier_label"] == "measured only, no control"
     assert summary["policy"]["show_gate"] is False and "ref_usd" not in summary["tokens_session"]
-    assert 'document.querySelectorAll("[data-control]")' in server.PAGE and server.PAGE.count("data-control>") == 3
+    # the page drops the Gate view and a failure's next step and router scores when show_gate is false
+    ui = Path(__file__).parent.parent / "dashboard-ui" / "src"
+    app, failures = (ui / "App.tsx").read_text(), (ui / "Failures.tsx").read_text()
+    assert 'v !== "gate" || showGate' in app and 'view === "gate" && !showGate' in app
+    assert "showRecovery={summary.policy.show_gate}" in failures and failures.count("showRecovery &&") == 2
 
 
 def test_dashboard_shows_control_panels_for_claude_code():

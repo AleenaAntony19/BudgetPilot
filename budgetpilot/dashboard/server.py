@@ -5,20 +5,23 @@ BudgetPilot dashboard server.
 
 - binds 127.0.0.1 only and refuses requests whose Host header is not local
 - opens the database read-only (`file:...?mode=ro`); it cannot change anything
-- one embedded HTML page, no external requests, no CDN, no CORS headers
+- one self-contained page (static/index.html, built from dashboard-ui/),
+  no external requests, no CDN, no CORS headers
 - exits after 30 minutes without a request
 
 Every number on the page comes from a SQL query in this file. Token savings
 shown under "estimated" are estimates; the only measured figure is the paired
 A/B result written by `bp ab`.
 
-Standard library only.
+Standard library only; Node is needed only to rebuild the page.
 """
 
 import argparse
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+from pathlib import Path
 import random
 import sqlite3
 import sys
@@ -30,6 +33,9 @@ import budgetpilot
 from budgetpilot.core import state
 
 IDLE_EXIT_SECONDS = 30 * 60
+TASK_LIMIT = 50
+USAGE_DAYS = 30
+USAGE_SESSIONS = 20
 PORT_ATTEMPTS = 20
 _last_request = time.time()
 
@@ -235,10 +241,106 @@ def api_summary(conn):
     }
 
 
+def _project(cwd):
+    return os.path.basename(str(cwd or "").rstrip("/\\")) or None
+
+
+def _marks(values):
+    return ",".join("?" * len(values)) or "NULL"
+
+
+# The order cc_ledger.priced_rows expects.
+_PRICE_COLUMNS = ("input_tokens", "cache_write_5m", "cache_write_1h", "cache_read", "output_tokens",
+                  "thinking_tokens", "model", "ts", "provider")
+
+
+def _priced_turns(conn, where, params):
+    """Ledger turns matching `where`, priced from the price book now, keeping their task and session."""
+    from budgetpilot.core import cc_ledger
+
+    found = rows(conn, "SELECT task_id, session_id, input_tokens, cache_write_5m, cache_write_1h, cache_read, "
+                       "output_tokens, thinking_tokens, model, ts, COALESCE(provider, 'anthropic') AS provider "
+                       f"FROM cc_turns WHERE {where}", params)
+    priced = cc_ledger.priced_rows([tuple(r[c] for c in _PRICE_COLUMNS) for r in found])
+    return [{**turn, **price} for turn, price in zip(found, priced)]
+
+
+def _cost(turns):
+    from budgetpilot.core import cc_ledger
+
+    t = cc_ledger.totals(turns)
+    return {"turns": t["turns"], "billing_units": round(t["billing_units"], 1), "input": t["input_tokens"],
+            "cache_write": t["cache_write"], "cache_read": t["cache_read"], "output": t["output_tokens"],
+            # a turn with no tokens has nothing to price, whatever its model
+            "unpriced_turns": sum(1 for turn in turns if turn.get("price_guess") and any(
+                turn.get(name) for name in cc_ledger.TOKEN_FIELDS))}
+
+
+def _grouped(items, key):
+    groups = {}
+    for item in items:
+        groups.setdefault(item[key], []).append(item)
+    return groups
+
+
 def api_tasks(conn):
-    return {"tasks": rows(conn, "SELECT task_id, session_id, ts, scope, scope_conf, mode, budget_slider, "
-                                "prompt_tokens_est, ctx_used_est, ctx_budget, out_used, out_budget, status, "
-                                "overhead_tokens_est, pending_recovery FROM tasks_bp ORDER BY ts DESC LIMIT 25")}
+    """The newest tasks, each with what it cost and what happened during it."""
+    found = rows(conn, "SELECT task_id, session_id, ts, cwd, scope, scope_conf, mode, budget_slider, "
+                       "prompt_tokens_est, ctx_used_est, ctx_budget, out_used, out_budget, status, "
+                       "overhead_tokens_est, pending_recovery FROM tasks_bp ORDER BY ts DESC LIMIT ?", (TASK_LIMIT,))
+    ids = [t["task_id"] for t in found]
+    turns = _grouped(_priced_turns(conn, f"task_id IN ({_marks(ids)})", ids), "task_id") if ids else {}
+
+    def counts(table, condition):
+        return {r["task_id"]: r["n"] for r in rows(
+            conn, f"SELECT task_id, COUNT(*) AS n FROM {table} WHERE task_id IN ({_marks(ids)}) {condition} "
+                  "GROUP BY task_id", ids)}
+
+    gated = counts("gate_events", "AND verdict != 'allow'")
+    trimmed = counts("tool_obs", "AND truncated=1")
+    failed = counts("recovery_events", "")
+    for task in found:
+        task_id = task["task_id"]
+        task["timeline"] = _timeline(conn, task)
+        task["project"] = _project(task.pop("cwd"))
+        task["cost"] = _cost(turns.get(task_id, []))
+        task["gate_actions"] = gated.get(task_id, 0)
+        task["trimmed"] = trimmed.get(task_id, 0)
+        task["failed_runs"] = failed.get(task_id, 0)
+    return {"tasks": found, "total": one(conn, "SELECT COUNT(*) AS n FROM tasks_bp").get("n") or 0}
+
+
+def _local_day(ts):
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).astimezone().date()
+    except ValueError:
+        return None
+
+
+def api_usage(conn):
+    """Recorded usage per local calendar day (30 days up to the newest turn) and per session (newest 20)."""
+    latest = _local_day(one(conn, "SELECT MAX(ts) AS ts FROM cc_turns").get("ts"))
+    if latest is None:
+        return {"days": [], "sessions": []}
+    start = latest - timedelta(days=USAGE_DAYS - 1)
+    by_day = {}
+    # one day of slack for the timezone; the local day is checked again below
+    for turn in _priced_turns(conn, "ts >= ?", ((start - timedelta(days=1)).isoformat(),)):
+        day = _local_day(turn["ts"])
+        if day and day >= start:
+            by_day.setdefault(day, []).append(turn)
+    days, day = [], min(by_day, default=latest)
+    while day <= latest:  # days in between with nothing recorded stay as zeros
+        days.append({"day": day.isoformat(), **_cost(by_day.get(day, []))})
+        day += timedelta(days=1)
+    ids = [r["session_id"] for r in rows(
+        conn, "SELECT session_id, MAX(ts) AS last FROM cc_turns GROUP BY session_id ORDER BY last DESC LIMIT ?",
+        (USAGE_SESSIONS,))]
+    turns = _grouped(_priced_turns(conn, f"session_id IN ({_marks(ids)})", ids), "session_id")
+    cwds = {r["session_id"]: r["cwd"] for r in rows(conn, "SELECT session_id, cwd FROM cc_sessions")}
+    sessions = [{"session_id": i, "project": _project(cwds.get(i)), "last": max(str(t["ts"]) for t in turns[i]),
+                 **_cost(turns[i])} for i in reversed(ids) if i in turns]
+    return {"days": days, "sessions": sessions}
 
 
 def api_gate(conn):
@@ -251,6 +353,66 @@ def api_gate(conn):
                              "ORDER BY id DESC LIMIT 10"),
         "latency_ms": one(conn, "SELECT ROUND(AVG(latency_ms),2) AS mean, ROUND(MAX(latency_ms),2) AS max FROM gate_events"),
     }
+
+
+def _incident_status(signature, latest, pending):
+    """Where one failure stands, from its newest recovery event and its task's pending recovery."""
+    if latest is None:
+        return "open"
+    if pending == signature:
+        return "waiting"
+    outcome = latest.get("outcome")
+    by_outcome = {"resolved": "resolved", "attempt_cap": "stopped", "observed": "observed",
+                  "not_managed": "unmanaged"}
+    if outcome in by_outcome:
+        return by_outcome[outcome]
+    return "applied" if latest.get("chosen") else "open"
+
+
+def _timeline(conn, task):
+    """One task's story in time order: the prompt, gate interventions, trimmed output, failed test runs."""
+    if not task:
+        return []
+    task_id = task["task_id"]
+    items = [{"kind": "task", "ts": task["ts"], "scope": task["scope"], "mode": task["mode"],
+              "prompt_tokens_est": task["prompt_tokens_est"]}]
+    items += [{"kind": "gate", **r} for r in rows(
+        conn, "SELECT ts, tool, verdict, rule, reason, tokens_avoided_est FROM gate_events "
+              "WHERE task_id=? AND verdict != 'allow' ORDER BY id DESC LIMIT 40", (task_id,))]
+    items += [{"kind": "trim", **r} for r in rows(
+        conn, "SELECT ts, tool, trimmed_tokens_est FROM tool_obs WHERE task_id=? AND truncated=1 "
+              "ORDER BY id DESC LIMIT 20", (task_id,))]
+    items += [{"kind": "failure", **r} for r in rows(
+        conn, "SELECT ts, signature, failure_class, attempt, recommended, chosen, decided_by, outcome "
+              "FROM recovery_events WHERE task_id=? ORDER BY id DESC LIMIT 20", (task_id,))]
+    return sorted(items, key=lambda i: i.get("ts") or 0)
+
+
+def api_incidents(conn):
+    """Failure fingerprints, each with its newest recovery decision and that task's timeline."""
+    found = rows(conn, "SELECT signature, repo_id, failure_class, count, first_seen, last_seen, sample_message, "
+                       "actions_tried, resolved_by, last_task_id FROM failure_fingerprints "
+                       "ORDER BY last_seen DESC LIMIT 100")
+    for item in found:
+        item["actions_tried"] = _json_field(item["actions_tried"], [])
+        item["resolved_by"] = _json_field(item["resolved_by"], {})
+        latest = one(conn, "SELECT r.task_id, r.ts, r.attempt, r.router_scores, r.recommended, r.chosen, "
+                           "r.decided_by, r.outcome FROM recovery_events r "
+                           "LEFT JOIN tasks_bp t ON t.task_id = r.task_id "
+                           "WHERE r.signature=? AND COALESCE(t.repo_id, '')=? ORDER BY r.id DESC LIMIT 1",
+                     (item["signature"], item["repo_id"] or "")) or None
+        task_id = (latest or {}).get("task_id") or item.pop("last_task_id", None)
+        item.pop("last_task_id", None)
+        task = one(conn, "SELECT task_id, ts, cwd, scope, mode, prompt_tokens_est, pending_recovery "
+                         "FROM tasks_bp WHERE task_id=?", (task_id,)) or None
+        item["status"] = _incident_status(item["signature"], latest, (task or {}).get("pending_recovery"))
+        if latest:
+            latest["router_scores"] = _json_field(latest["router_scores"], {})
+        item["latest"] = latest
+        item["project"] = _project((task or {}).get("cwd"))
+        item["timeline"] = _timeline(conn, task)
+    found.sort(key=lambda i: i["status"] != "waiting")  # stable: a pending choice first, then newest
+    return {"incidents": found}
 
 
 def api_failures(conn):
@@ -288,7 +450,15 @@ def api_connections(conn):
 
 
 def api_ab(conn):
-    return {"summary": ab_summary(conn),
+    summary = ab_summary(conn)
+    experiment = []
+    if summary["available"]:  # every run behind the headline figure, however many experiments came after
+        experiment = rows(conn, "SELECT pair_id, arm, task_id, repeat, passed, billing_units, turns, wall_s, ts, "
+                                "detail FROM ab_runs WHERE pair_id LIKE ? ORDER BY task_id, repeat, arm",
+                          (summary["experiment"] + ":%",))
+    for run in experiment:
+        run["model"] = _json_field(run.pop("detail"), {}).get("model")
+    return {"summary": summary, "experiment_runs": experiment,
             "runs": rows(conn, "SELECT pair_id, arm, task_id, repeat, passed, billing_units, in_tok, cache_w, cache_r, "
                                "out_tok, turns, wall_s, ts FROM ab_runs ORDER BY ts DESC LIMIT 60")}
 
@@ -296,109 +466,25 @@ def api_ab(conn):
 ROUTES = {
     "/api/summary": api_summary, "/api/tasks": api_tasks, "/api/gate": api_gate, "/api/failures": api_failures,
     "/api/recovery": api_recovery, "/api/connections": api_connections, "/api/ab": api_ab,
+    "/api/incidents": api_incidents, "/api/usage": api_usage,
 }
 
 # ------------------------------------------------------------------ page
-PAGE = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>BudgetPilot</title>
-<style>
-:root{--bg:#fff;--fg:#1f2a1f;--muted:#5f6b5f;--panel:#e8f5e9;--accent:#2e7d32;--line:#cfe3d1;--warn:#b26a00;--bad:#b3261e}
-@media (prefers-color-scheme: dark){:root{--bg:#121512;--fg:#e4ece4;--muted:#9aa89a;--panel:#1b2a1d;--accent:#81c784;--line:#2c3f2e;--warn:#ffb74d;--bad:#ef9a9a}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:1080px;margin:0 auto;padding:16px}
-h1{font-size:18px;margin:0 0 4px;color:var(--accent)}h2{font-size:13px;margin:0 0 8px;color:var(--accent);text-transform:uppercase;letter-spacing:.04em}
-.sub{color:var(--muted);font-size:12px;margin-bottom:12px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
-section{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:12px;min-width:0}
-.wide{grid-column:1/-1}
-.strip{display:flex;flex-wrap:wrap;gap:6px 18px}.strip div{white-space:nowrap}
-.k{color:var(--muted)}.v{font-weight:600}.big{font-size:28px;font-weight:700;color:var(--accent)}
-.pill{display:inline-block;padding:1px 8px;border:1px solid var(--accent);border-radius:10px;color:var(--accent);font-weight:600}
-.pill.off{border-color:var(--muted);color:var(--muted)}.pill.observe{border-color:var(--warn);color:var(--warn)}
-table{width:100%;border-collapse:collapse;font-size:12.5px}th,td{text-align:left;padding:3px 6px 3px 0;border-bottom:1px solid var(--line);vertical-align:top}
-th{color:var(--muted);font-weight:500}td.n,th.n{text-align:right}
-.scroll{overflow-x:auto}.empty{color:var(--muted);font-style:italic}
-.bar{height:8px;background:var(--bg);border:1px solid var(--line);border-radius:4px;overflow:hidden;margin:2px 0 8px}
-.bar i{display:block;height:100%;background:var(--accent)}.bar i.over{background:var(--bad)}
-.est{color:var(--muted);font-size:12px}.warn{color:var(--warn)}.bad{color:var(--bad)}
-.banner{border:1px solid var(--bad);color:var(--bad);border-radius:6px;padding:8px 12px;margin:0 0 12px}
-svg{display:block;width:100%;height:36px}code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
-</style></head><body><main>
-<h1>BudgetPilot</h1><div class="sub" id="asof">loading…</div>
-<div class="banner" id="banner" hidden></div>
-<div class="grid">
-<section class="wide"><h2>Status</h2><div class="strip" id="status"></div></section>
-<section><h2>Tokens</h2><div id="tokens"></div></section>
-<section><h2>Savings</h2><div id="savings"></div></section>
-<section data-control><h2>Scope &amp; budget</h2><div id="scope"></div></section>
-<section data-control><h2>Gate</h2><div id="gate"></div></section>
-<section class="wide"><h2>Failure fingerprints (persistent ledger)</h2><div class="scroll" id="failures"></div></section>
-<section class="wide" data-control><h2>Recovery</h2><div class="scroll" id="recovery"></div></section>
-<section class="wide"><h2>Connections</h2><div class="scroll" id="connections"></div></section>
-</div></main>
-<script>
-const $=id=>document.getElementById(id);
-const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-const num=n=>n==null?"–":Number(n).toLocaleString("en-US",{maximumFractionDigits:0});
-const pct=x=>x==null?"–":(100*x).toFixed(1)+"%";
-const ago=t=>{if(!t)return"never";const s=Math.max(0,Date.now()/1000-t);return s<90?Math.round(s)+" s ago":s<5400?Math.round(s/60)+" min ago":s<172800?Math.round(s/3600)+" h ago":Math.round(s/86400)+" d ago"};
-const empty=t=>`<div class="empty">${t}</div>`;
-const table=(heads,body)=>`<table><tr>${heads.map(h=>`<th${h.n?' class="n"':""}>${h.t??h}</th>`).join("")}</tr>${body}</table>`;
-function spark(v,drops){if(!v||v.length<2)return empty("no data yet");const w=300,h=36,x=i=>i*w/(v.length-1),y=p=>h-2-p*(h-4);
- const pts=v.map((p,i)=>x(i).toFixed(1)+","+y(p).toFixed(1)).join(" ");
- const marks=(drops||[]).map(i=>`<circle cx="${x(i).toFixed(1)}" cy="${y(v[i]).toFixed(1)}" r="3" fill="var(--bad)"/>`).join("");
- return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><polyline fill="none" stroke="var(--accent)" stroke-width="1.5" points="${pts}"/>${marks}</svg>`}
-function tok(t,label){if(!t||!t.turns)return `<div class="k">${label}</div>`+empty("no data yet");
- return `<div class="k">${label} · ${num(t.turns)} turns</div>`+table(["input","cache write","cache read","output","thinking*"].map(t=>({t,n:1})),
- `<tr><td class="n">${num(t.input)}</td><td class="n">${num(t.cache_write)}</td><td class="n">${num(t.cache_read)}</td><td class="n">${num(t.output)}</td><td class="n">${num(t.thinking)}</td></tr>`)+
- `<div>${esc(P.units_label)} <span class="v">${num(t.billing_units)}</span> · cache-hit <span class="v">${pct(t.cache_hit_ratio)}</span>${t.ref_usd!=null?` · ${esc(P.dollars_label||"API-equivalent estimate")} $${Number(t.ref_usd).toFixed(4)}${t.price_guess?' <span class="warn">(price guessed)</span>':""}`:""}</div>`}
-let P={units_label:"billing units"};
-const bar=(u,b)=>{const p=b?Math.min(100,100*u/b):0;return `<div class="bar"><i class="${u>b?"over":""}" style="width:${p}%"></i></div>`};
-async function get(p){const r=await fetch(p,{cache:"no-store"});return r.json()}
-async function refresh(){try{
- const [s,g,f,r,c]=await Promise.all(["summary","gate","failures","recovery","connections"].map(n=>get("/api/"+n)));
- $("asof").textContent=`as of ${s.as_of} · local only (127.0.0.1) · read-only · refreshes every 3 s`;
- const label={enforce:"ON",observe:"OBSERVE",off:"OFF"}[s.mode]||s.mode;
- $("status").innerHTML=`<div><span class="pill ${esc(s.mode)}">${label}</span></div><div><span class="k">budget</span> <span class="v">${esc(s.budget)}</span></div>
- <div><span class="k">hooks</span> <span class="v">${ago(s.hooks_last_seen)}</span></div><div><span class="k">MCP</span> <span class="v">${ago(s.mcp_last_seen)}</span></div>
- <div><span class="k">host</span> <span class="v">${esc(s.host_adapter.name)}</span> <span class="k">${esc(s.host_adapter.tier_label)}${s.host?" · "+esc(s.host):""}</span></div>
- <div><span class="k">billing</span> <span class="v">${esc(s.billing.mode)}</span> <span class="k">${esc(s.billing.confidence)} confidence${s.billing.set_by_user?", set by you":""}${s.billing.mixed?", mixed":""} · ${esc(s.billing.provider)}</span></div>
- <div><span class="k">prices</span> <span class="v">${esc((s.prices.fetched_at||"never").slice(0,10))}</span>${s.prices.stale?' <span class="bad">stale</span>':""}${s.drift&&s.drift.message?' <span class="warn">'+esc(s.drift.message)+'</span>':""}</div>
- <div><span class="k">version</span> <span class="v">${esc(s.version)}</span></div>`;
- const b=$("banner");b.hidden=!s.banner;b.textContent=s.banner||"";
- P=s.policy;
- document.querySelectorAll("[data-control]").forEach(e=>{e.hidden=!s.policy.show_gate});
- $("tokens").innerHTML=tok(s.tokens_session,"This session")+"<br>"+tok(s.tokens_24h,"Last 24 hours")+
- `<div class="k" style="margin-top:8px">cache-hit ratio per turn${s.cache_drops.length?' · <span class="bad">'+s.cache_drops.length+" drop(s) over 20 points</span>":""}</div>`+spark(s.cache_ratio_series,s.cache_drops)+
- `<div class="est">*thinking tokens are already included in output. ${esc(s.policy.note)}${s.dollar_sessions_24h?" 24-hour dollars count only the "+s.dollar_sessions_24h+" session(s) billed per token.":""}</div>`;
- const m=s.measured,e=s.estimated;
- $("savings").innerHTML=`<div class="k">Measured (paired A/B)</div>`+(m.available?
- `<div class="big">${m.mean_change_pct>0?"+":""}${m.mean_change_pct}%</div><div>billing units, enforce vs observe · 95% CI ${m.ci_low_pct}% to ${m.ci_high_pct}% · ${m.pairs} pairs</div>
- <div>tasks passed: observe ${m.observe_pass}/${m.pairs}, enforce ${m.enforce_pass}/${m.pairs}</div>`:
- `<div class="big">–</div><div>not run yet — <code>bp ab smoke</code></div>`)+
- `<div class="est" style="margin-top:10px">Estimated (not measured): avoided by gate ~${num(e.avoided_by_gate)} tokens, by trimming ~${num(e.avoided_by_trim)}; BudgetPilot overhead ~${num(e.overhead)}; net ~${num(e.net)} (estimated).</div>`;
- const t=s.task;
- $("scope").innerHTML=t?`<div>scope <span class="v">${t.scope}</span> <span class="k">(confidence ${Number(t.scope_conf).toFixed(2)}, ${esc(t.mode)}, ${esc(t.status)})</span></div>
- <div class="k">context added by tools: ~${num(t.ctx_used_est)} / ${num(t.ctx_budget)} (estimated)</div>${bar(t.ctx_used_est,t.ctx_budget)}
- <div class="k">output: ${num(t.out_used)} / ${num(t.out_budget)}</div>${bar(t.out_used,t.out_budget)}
- ${t.pending_recovery?`<div class="warn">recovery pending: ${esc(t.pending_recovery.slice(0,8))}</div>`:""}`:empty("no task yet");
- const counts=Object.entries(g.counts);
- $("gate").innerHTML=counts.length?`<div class="strip">${counts.map(([k,v])=>`<div><span class="k">${esc(k)}</span> <span class="v">${num(v)}</span></div>`).join("")}</div>`+
- (g.top_rules.length?table(["rule","verdict",{t:"n",n:1},{t:"avoided (est.)",n:1}],g.top_rules.map(x=>`<tr><td>${esc(x.rule)}</td><td>${esc(x.verdict)}</td><td class="n">${num(x.n)}</td><td class="n">${num(x.avoided_est)}</td></tr>`).join("")):"")+
- `<div class="k" style="margin-top:8px">last 10</div>`+table(["tool","verdict","rule"],g.recent.map(x=>`<tr><td>${esc(x.tool)}</td><td>${esc(x.verdict)}</td><td title="${esc(x.reason)}">${esc(x.rule)}</td></tr>`).join("")):empty("no data yet");
- $("failures").innerHTML=f.fingerprints.length?table(["signature","class",{t:"count",n:1},"last seen","actions tried","resolved by","message"],
- f.fingerprints.map(x=>`<tr><td><code>${esc(x.signature.slice(0,8))}</code></td><td>${esc(x.failure_class)}</td><td class="n">${num(x.count)}</td><td>${ago(x.last_seen)}</td><td>${esc(x.actions_tried.join(", ")||"–")}</td><td>${esc(Object.entries(x.resolved_by).map(([k,v])=>k+" ×"+v).join(", ")||"–")}</td><td>${esc(x.sample_message)}</td></tr>`).join("")):empty("no failures recorded yet");
- $("recovery").innerHTML=r.events.length?table(["when","signature","class",{t:"attempt",n:1},"recommended","chosen","by","outcome"],
- r.events.map(x=>`<tr><td>${ago(x.ts)}</td><td><code>${esc((x.signature||"").slice(0,8))}</code></td><td>${esc(x.failure_class)}</td><td class="n">${x.attempt}</td><td>${esc(x.recommended)}</td><td>${esc(x.chosen||"–")}</td><td>${esc(x.decided_by||"–")}</td><td>${esc(x.outcome||"–")}</td></tr>`).join("")):empty("no recovery decisions yet");
- const cal=c.calibration;
- $("connections").innerHTML=(c.connections.length?table(["name","kind","last seen","detail"],c.connections.map(x=>`<tr><td>${esc(x.name)}</td><td>${esc(x.kind)}</td><td>${ago(x.last_seen)}</td><td>${esc(Object.entries(x.detail).filter(([k,v])=>v!=null).map(([k,v])=>k+"="+v).join(" "))}</td></tr>`).join("")):empty("no connections yet — run <code>bp install</code>, then start a Claude Code session"))+
- `<div style="margin-top:8px"><span class="k">dashboard</span> pid ${c.dashboard.pid} · <span class="k">transcript</span> ${esc(c.transcript?c.transcript.transcript_path:"none yet")}</div>
- <div><span class="k">estimator calibration (derived)</span> ${cal.ratio==null?"no data yet":`estimated / derived-actual = ${cal.ratio} over ${cal.tasks} task(s)`+(cal.ok?"":' <span class="warn">outside ±25%</span>')}</div>`;
-}catch(err){$("asof").textContent="dashboard server not reachable"}}
-refresh();setInterval(refresh,3000);
-</script></body></html>
-"""
+PAGE_PATH = Path(__file__).with_name("static") / "index.html"
+_NOT_BUILT = ("<!doctype html><title>BudgetPilot</title><p>The dashboard page has not been built. "
+              "Run <code>npm ci &amp;&amp; npm run build</code> in <code>dashboard-ui/</code>.</p>")
+
+
+_NOT_FOUND = ("<!doctype html><meta charset=utf-8><title>BudgetPilot · Not found</title>"
+              "<body style='font-family:sans-serif;max-width:680px;margin:96px auto;padding:0 24px'>"
+              "<h1 style='color:#2e7d32'>This page does not exist</h1><p><a href='/'>Back to the dashboard</a></p>")
+
+
+def load_page() -> str:
+    try:
+        return PAGE_PATH.read_text(encoding="utf-8")
+    except OSError:
+        return _NOT_BUILT
 
 
 # ------------------------------------------------------------------ HTTP
@@ -417,7 +503,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
-                         "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'")
+                         "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; "
+                         "img-src data:; font-src data:")
         self.end_headers()
         self.wfile.write(data)
 
@@ -430,11 +517,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = urlparse(self.path).path
         if path in ("/", "/index.html"):
-            self._send(200, PAGE, "text/html; charset=utf-8")
+            self._send(200, load_page(), "text/html; charset=utf-8")
             return
         route = ROUTES.get(path)
         if route is None:
-            self._send(404, '{"error":"not found"}', "application/json")
+            if path.startswith("/api/"):
+                self._send(404, '{"error":"not found"}', "application/json")
+            else:
+                self._send(404, _NOT_FOUND, "text/html; charset=utf-8")
             return
         conn = connect(self.db_path)
         try:
